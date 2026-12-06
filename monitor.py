@@ -30,7 +30,7 @@ HELP = """Команды:
   run           запустить мониторинг (остановка: Ctrl+C)
   stats         показать статистику каналов
   check-now     сразу проверить ожидающие и нерешённые прогнозы (сначала останови бота)
-  reset-unresolved  поставить нерешённые прогнозы на повторную проверку (сначала останови бота)
+  reset-unresolved  проверить нерешённые прогнозы и поставить фото в очередь (сначала останови бота)
   backup        создать зашифрованную копию базы
   backup-key    показать ключ восстановления
   restore ФАЙЛ  восстановить базу из копии (сначала останови бота)
@@ -318,32 +318,37 @@ def offline_app(cfg):
     return app
 
 def cmd_reset_unresolved():
-    if not (DATA / "tips.db").is_file():
-        raise SystemExit("База data/tips.db не найдена: сбрасывать нечего.")
-    app = offline_app({})
-    try:
-        tips = app.tips.reset_unresolved(int(time.time()))
-        posts = app.store.queue_unresolved_posts()
-    finally:
-        app.store.close()
-    print(f"На повторную проверку: прогнозов — {tips}, публикаций без распознанной ставки — {posts}.")
+    cmd_check_now(unresolved_only=True)
 
-def cmd_check_now():
+def cmd_check_now(*, unresolved_only=False):
     import sports
     if not (DATA / "tips.db").is_file():
         raise SystemExit("База data/tips.db не найдена: проверять нечего.")
     cfg = load_config(required=False)
-    log = setup_logging(DATA / "monitor.log")
     app = offline_app(cfg)
     try:
         now = int(time.time())
-        queued = app.tips.queue_immediate_checks(now)
+        if unresolved_only:
+            tip_ids = app.tips.reset_unresolved_ids(now)
+            queued = len(tip_ids)
+            posts = app.store.queue_unresolved_posts()
+        else:
+            tip_ids = None
+            queued = app.tips.queue_immediate_checks(now)
+        pair = _saved_bot_pair() if queued else None
+        app.log = log = setup_logging(DATA / "monitor.log", [pair[0]] if pair else [])
         log.info("На немедленную проверку поставлено прогнозов: %s.", queued, extra={"standalone": True})
+        if unresolved_only:
+            log.info("Публикаций без распознанной ставки поставлено в очередь: %s.", posts)
         if queued:
+            if pair:
+                app.bot = make_bot(pair)
+            else:
+                log.warning("Получатель не привязан: результаты будут записаны без уведомлений Telegram.")
             try:
                 sports.warm_up(show_browser=cfg.get("show_browser", sports.SHOW_BROWSER),
                                profile_path=cfg.get("chrome_profile_path"))
-                app.tick(now)
+                app.tick(now, tip_ids=tip_ids, manual=True)
             finally:
                 sports.close_browser()
     finally:

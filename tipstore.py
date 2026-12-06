@@ -97,14 +97,17 @@ class TipStore:
         return [dict(r) for r in self.db.execute("SELECT * FROM checks WHERE tip_id=? ORDER BY id", (tip_id,))]
 
     def reset_unresolved(self, now):
+        return len(self.reset_unresolved_ids(now))
+
+    def reset_unresolved_ids(self, now):
         with self.db:
             return self._reset_unresolved(now)
 
     def _reset_unresolved(self, now):
-        return self.db.execute(
+        return [row[0] for row in self.db.execute(
             "UPDATE tips SET event_status='Unknown', status_checked_at=NULL, outcome='pending',"
             " outcome_source=NULL, settled_at=NULL, first_check_at=?, next_check_at=?, retries=0"
-            " WHERE active=1 AND event_status='unresolved' AND outcome IN ('pending','unknown')", (now, now)).rowcount
+            " WHERE active=1 AND event_status='unresolved' AND outcome IN ('pending','unknown') RETURNING id", (now, now))]
 
     def queue_immediate_checks(self, now):
         with self.db:

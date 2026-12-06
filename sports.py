@@ -366,8 +366,11 @@ def _parse_sofa(data, sport_slug):
         tournament = ev.get("tournament") or {}
         if sport == "esports":
             category = tournament.get("category") or ev.get("category") or {}
-            if any(norm(category.get(key)).replace(" ", "") == "dota2" for key in ("name", "slug")):
+            names = {norm(category.get(key)).replace(" ", "") for key in ("name", "slug")}
+            if "dota2" in names:
                 period_scores["esports_game"] = "dota2"
+            elif names & {"counterstrike", "counterstrike2", "cs2", "csgo"}:
+                period_scores["esports_game"] = "cs2"
         women = any(WOMEN_TAGS.search(norm(t.get("name"))) for t in (tournament, tournament.get("uniqueTournament") or {}))
         out.append({"home": home, "away": away, "home_team_id": home_team_id, "away_team_id": away_team_id,
                     "start": ev.get("startTimestamp"), "women": women,
@@ -1308,6 +1311,94 @@ def _parse_sofa_map_winners(games, event):
     return _parse_sofa_map_results(games, event).get("map_winners", {})
 
 
+_ESPORTS_MAP_HEADING = re.compile(r"^(?:map|game)\s*#?(\d+)(?:\s*[-–—:]\s*.+)?$", re.I)
+_ESPORTS_SCORE_PAIR = re.compile(r"(\d{1,3})(?:\s*[-–—−:：]\s*|\n)(\d{1,3})")
+
+
+def _visible_esports_maps(text, event):
+    sides = {norm(event[side]): i for i, side in enumerate(("home", "away"), 1)}
+    if len(sides) != 2 or "" in sides:
+        return {}
+    sections = {}
+    blocks = None
+    previous_heading = False
+    for line in filter(None, map(str.strip, text.splitlines())):
+        if heading := _ESPORTS_MAP_HEADING.fullmatch(line):
+            # Adjacent headings can be tab labels, not the identity of the visible scorecard.
+            blocks = None if previous_heading else sections.setdefault(int(heading[1]), [])
+            if blocks is not None:
+                blocks.append([])
+            previous_heading = True
+        else:
+            if blocks and len(blocks[-1]) < 12:
+                blocks[-1].append(line)
+            previous_heading = False
+
+    maps = {}
+    total = event["home_score"] + event["away_score"]
+    for number, blocks in sections.items():
+        if not 1 <= number <= total:
+            continue
+        candidates = set()
+        for lines in blocks:
+            if any(re.fullmatch(r"live|upcoming|not started|in progress", line, re.I) for line in lines):
+                continue
+            winners, scores = set(), set()
+            teams = [(i, sides[norm(line)]) for i, line in enumerate(lines) if norm(line) in sides]
+            team_scores = {}
+            for i, line in enumerate(lines):
+                if named := re.fullmatch(r"(?:winner\s*:?\s*(.+)|(.+)\s+(?:won|winner))", line, re.I):
+                    if side := sides.get(norm(named[1] or named[2])):
+                        winners.add(side)
+                if line.rstrip(":").lower() == "winner" and i + 1 < len(lines):
+                    if side := sides.get(norm(lines[i + 1])):
+                        winners.add(side)
+                if row := re.fullmatch(r"(.+?)\s+(\d{1,3})", line):
+                    if side := sides.get(norm(row[1])):
+                        team_scores.setdefault(side, set()).add(int(row[2]))
+            if len(team_scores) == 2 and all(len(values) == 1 for values in team_scores.values()):
+                scores.add(tuple(next(iter(team_scores[side])) for side in (1, 2)))
+            for (left, first), (right, second) in zip(teams, teams[1:]):
+                if first == second or not 2 <= right - left <= 4:
+                    continue
+                middle = lines[left + 1:right]
+                pair = _ESPORTS_SCORE_PAIR.fullmatch("\n".join(middle))
+                if pair:
+                    score = tuple(map(int, pair.groups()))
+                    scores.add(score if first == 1 else score[::-1])
+            if len(winners) <= 1 and len(scores) <= 1 and (winners or scores):
+                candidates.add((next(iter(winners), None), next(iter(scores), None)))
+        if len(candidates) == 1:
+            maps[number], = candidates
+    return maps
+
+
+def _esports_map_fallback(event, maps):
+    winners = dict(event.get("map_winners", {}))
+    scores = dict(event.get("map_scores", {}))
+    for number, (winner, score) in maps.items():
+        api_winner = winners.get(number)
+        if api_winner and winner and api_winner != winner:
+            continue
+        winner = api_winner or winner
+        if score == (0, 0):
+            score = None
+        if score and event.get("esports_game") == "cs2":
+            score_winner = 1 if score[0] > score[1] else 2 if score[1] > score[0] else None
+            if not score_winner or (winner and winner != score_winner):
+                score = None
+            else:
+                winner = score_winner
+        if winner:
+            winners[number] = winner
+        if score:
+            scores.setdefault(number, score)
+    if any(list(winners.values()).count(side) > event[key]
+           for side, key in enumerate(("home_score", "away_score"), 1)):
+        return {}
+    return {"map_winners": winners, "map_scores": scores}
+
+
 def _finished_esports_card(text, event_id, display_day, start=None):
     """Read one finished series header, not scores from the search list or other fixtures."""
     text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
@@ -1401,6 +1492,7 @@ def _open_sofa_result(page, scope, match, deadline, *, show_browser, expected_id
     evidence = {}
     opened_url = None
     next_map_fetch = 0
+    map_api_forbidden = False
 
     def score_evidence(source, raw):
         if evidence.get(source) != raw:
@@ -1434,13 +1526,19 @@ def _open_sofa_result(page, scope, match, deadline, *, show_browser, expected_id
                 pass
         return None
 
-    def read_visible_result(opened_id, limit, parsed):
+    def read_match_text(limit):
         try:
-            visible = page.locator("body").inner_text(timeout=_sofa_wait_ms(limit, 500))
+            main = page.locator("main:visible, [role='main']:visible").first
+            return (main if main.count() else page.locator("body")).inner_text(timeout=_sofa_wait_ms(limit, 500))
         except (Error, concurrent.futures.TimeoutError) as exc:
             if _is_target_closed_error(exc):
                 raise
             score_evidence("match header", "(not readable)")
+            return None
+
+    def read_visible_result(opened_id, limit, parsed):
+        visible = read_match_text(limit)
+        if visible is None:
             return None
         lines = [line for line in visible.splitlines() if line.strip()]
         header = "\n".join(lines[:16])
@@ -1473,6 +1571,9 @@ def _open_sofa_result(page, scope, match, deadline, *, show_browser, expected_id
         return fallback
 
     def read_games(response, result):
+        nonlocal map_api_forbidden
+        if response is not None and not response.ok and response.status == 403:
+            map_api_forbidden = True
         games = response.json().get("games") if response is not None and response.ok else None
         score_evidence("esports-games", repr(games)[:1200] if games is not None
                        else f"HTTP {response.status}" if response is not None else "(no response)")
@@ -1562,10 +1663,16 @@ def _open_sofa_result(page, scope, match, deadline, *, show_browser, expected_id
                         if result and result["start"] and _has_esports_series_score(result):
                             result_id = str(result["event_id"])
                             result.update(read_captured_map_results(result_id, result))
-                            if (not has_requested_maps(result) and time.monotonic() >= next_map_fetch
+                            if (not has_requested_maps(result) and not map_api_forbidden
+                                    and time.monotonic() >= next_map_fetch
                                     and (result_id, True) not in requests.values()):
                                 result.update(_sofa_map_results(page, result, until, read_games=read_games))
                                 next_map_fetch = time.monotonic() + 1
+                            if (next_map_fetch or map_api_forbidden) and not has_requested_maps(result):
+                                if visible := read_match_text(until):
+                                    maps = _visible_esports_maps(visible, result)
+                                    score_evidence("HTML map results", maps)
+                                    result.update(_esports_map_fallback(result, maps))
                             if has_requested_maps(result):
                                 log.info("[Debug] Read esports score: %s:%s; map winners=%s; map scores=%s",
                                          result["home_score"], result["away_score"],
@@ -1576,7 +1683,12 @@ def _open_sofa_result(page, scope, match, deadline, *, show_browser, expected_id
         wanted = ("finished series header with both teams, a non-zero map count and a verified kickoff"
                   if slug == "esports" else "match event")
         if result and result["start"] and _has_esports_series_score(result):
-            wanted = f"winner of map {map_number}" if map_number else f"score of map {map_score_number}"
+            missing = []
+            if map_number and map_number not in result.get("map_winners", {}):
+                missing.append(f"winner of map {map_number}")
+            if map_score_number and map_score_number not in result.get("map_scores", {}):
+                missing.append(f"score of map {map_score_number}")
+            wanted = " and ".join(missing)
         log.warning("[Debug] Timeout waiting for score element: expected %s; found %r; API error=%s; URL=%s",
                     wanted, evidence, api_error, page.url)
         if result and is_match_page(page.url):

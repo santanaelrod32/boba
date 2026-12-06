@@ -575,7 +575,7 @@ class App:
         link = tip.get('link') or notify.post_link(row['channel_id'], row['msg_id'])
         return notify.format_settlement_failure(tip, row['msg_id'], note.rstrip('.'), link)
 
-    def _finish(self, tid, row, outcome, note, st, now, result_for_msg, *, notify_ok=True):
+    def _finish(self, tid, row, outcome, note, st, now, result_for_msg, *, notify_ok=True, manual=False):
         if not self.tips.finish_once(tid, outcome, st.get('source'), st['status'], note, now):
             return self.tips.get(tid)['outcome']
         name = row['channel_name']
@@ -592,10 +592,12 @@ class App:
             message = notify.format_result(row['data'], name, outcome, note, result_for_msg, self.tz, self.stats_text(name))
             # A series result must not suppress the outcome of a separate map bet.
             result_pick = self._pick_key(row['data'], st) if st.get('sport') == 'esports' else None
+            if manual and not result_pick:
+                result_pick = f"tip:{tid}"
             self._send_match_notice(st, message, result_pick=result_pick)
         return outcome
 
-    def run_result_check(self, tid, now=None, *, startup=False):
+    def run_result_check(self, tid, now=None, *, startup=False, manual=False):
         now = int(now or time.time())
         row = self.tips.get(tid)
         if not row or not row['active'] or row['outcome'] not in ('pending', 'unknown'):
@@ -625,7 +627,8 @@ class App:
             outcome, note = self._try_outcome(t, st)
             if outcome != 'pending':
                 return self._finish(tid, row, outcome, note, st, now, msg_result,
-                                    notify_ok=self._notify_match(st, not (startup or t.get('silent_result'))))
+                                    notify_ok=manual or self._notify_match(st, not (startup or t.get('silent_result'))),
+                                    manual=manual)
         if st['status'] in ('Live', 'Upcoming') and st['status'] != row['event_status'] and self._notify_match(st, False):
             self._send_match_notice(st, notify.format_tip(t, name, st, self.tz, stats_text=self.stats_text(name)),
                                     notify.tip_markup(tid))
@@ -690,12 +693,12 @@ class App:
         text = notify.format_tip(t, name, st, self.tz, stats_text=self.stats_text(name))
         return {'text': text, 'toast': 'Статус обновлён.', 'closed': False}
 
-    def tick(self, now=None, backup_fn=None):
+    def tick(self, now=None, backup_fn=None, *, tip_ids=None, manual=False):
         now = int(now or time.time())
         done = []
-        for tid in self.tips.due(now):
+        for tid in self.tips.due(now) if tip_ids is None else tip_ids:
             try:
-                done.append((tid, self.run_result_check(tid, now)))
+                done.append((tid, self.run_result_check(tid, now, manual=manual)))
             except Exception as e:
                 self.log.error("Не удалось проверить результат прогноза №%s: %s", tid, error_ru(e))
         if backup_fn and now - int(self.store.get_setting("last_backup", 0)) >= 24 * H:

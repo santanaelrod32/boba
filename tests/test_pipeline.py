@@ -507,9 +507,14 @@ Arsenal v Chelsea"""
             with self.assertLogs("t", "WARNING"):
                 tid = self.post(TIP, msg_id=403)[1][0]
             original_checks = self.app.tips.checks(tid)
+            row = self.app.tips.get(tid)
+            self.app.tips.update(tid, data=json.dumps(dict(row["data"], silent_result=True)))
+            self.app.store.record(-100, "Chan A", 408, "", "photo", "photo.jpg", T0, now=T0)
+            self.app.store.set_stage(-100, 408, "parse_unresolved")
             unchanged = {}
             for msg_id, outcome, status, active in [
-                (404, "win", "Finished", 1), (405, "unknown", "Unknown", 1), (406, "unknown", "unresolved", 0)
+                (404, "win", "Finished", 1), (405, "unknown", "Unknown", 1), (406, "unknown", "unresolved", 0),
+                (407, "pending", "Upcoming", 1),
             ]:
                 other, _ = self.app.tips.upsert(-100, msg_id, 0, "Chan A", {}, "", "", T0, T0)
                 self.app.tips.update(other, outcome=outcome, event_status=status, active=active)
@@ -517,28 +522,36 @@ Arsenal v Chelsea"""
             self.app.store.close()
 
             with (patch.object(monitor, "DATA", self.dir), patch.object(sys, "argv", ["monitor.py", "reset-unresolved"]),
-                  patch.object(monitor.time, "time", return_value=now), patch("builtins.print") as output):
+                  patch.object(monitor.time, "time", return_value=now), patch.object(monitor, "load_config", return_value={}),
+                  patch.object(monitor, "setup_logging", return_value=logging.getLogger("tips")),
+                  patch.object(monitor, "_saved_bot_pair", return_value=("123:test", "456")),
+                  patch("app.sports.warm_up"), patch("app.sports.close_browser"),
+                  patch("notify.Bot._call", return_value={"ok": True}) as telegram, self.assertLogs("tips", "INFO") as logs):
                 monitor.main()
-                self.assertIn("прогнозов — 1", output.call_args.args[0])
                 monitor.main()
-                self.assertIn("прогнозов — 0", output.call_args.args[0])
+
+            self.assertIn("поставлено прогнозов: 1.", "\n".join(logs.output))
+            self.assertIn("поставлено прогнозов: 0.", "\n".join(logs.output))
+            telegram.assert_called_once()
+            method, params = telegram.call_args.args
+            self.assertEqual((method, params["chat_id"]), ("sendMessage", "456"))
+            self.assertIn("Выигрыш", params["text"])
 
             restarted = App({}, logging.getLogger("t"), self.bot, self.dir / "tips.db")
             self.addCleanup(restarted.store.close)
             row = restarted.tips.get(tid)
-            self.assertEqual((row["event_status"], row["outcome"], row["next_check_at"], row["retries"]),
-                             ("Unknown", "pending", now, 0))
-            self.assertEqual(restarted.tips.checks(tid), original_checks)
+            self.assertEqual((row["event_status"], row["outcome"], row["settled_at"]), ("Finished", "win", now))
+            self.assertEqual(restarted.tips.checks(tid)[:len(original_checks)], original_checks)
+            self.assertEqual(restarted.store.queued_unresolved_posts(-100), [408])
             for other, previous in unchanged.items():
                 self.assertEqual(restarted.tips.get(other), previous)
-            self.assertEqual(restarted.tick(now), [(tid, "win")])
             self.assertEqual(lookup.call_count, 2)
 
     def test_check_now_cli_processes_only_active_pending_and_unresolved_tips(self):
         self.addCleanup(self.app.store.close)
         self.feed.state["Arsenal"] = up()
         pending = self.post(TIP)[1][0]
-        unresolved = self.post(TIP.replace("Over 2.5", "Under 4.5"), msg_id=2)[1][0]
+        unresolved = self.post(TIP.replace("Over 2.5", "Under 3.5"), msg_id=2)[1][0]
         tips = self.app.tips
         tips.update(unresolved, event_status="unresolved", outcome="unknown", next_check_at=None)
         earlier_checks = tips.checks(unresolved)
@@ -555,18 +568,20 @@ Arsenal v Chelsea"""
 
         tick = App.tick
 
-        def check_due(app, at):
+        def check_due(app, at, **kwargs):
             self.assertEqual(at, now)
             self.assertCountEqual(app.tips.due(now), [pending, unresolved])
             for tid in (pending, unresolved):
                 self.assertEqual(app.tips.get(tid)["next_check_at"], now)
-            return tick(app, at)
+            return tick(app, at, **kwargs)
 
         with (patch.object(monitor, "DATA", self.dir), patch.object(sys, "argv", ["monitor.py", "check-now"]),
               patch.object(monitor.time, "time", return_value=now), patch.object(monitor, "load_config", return_value={}),
               patch.object(monitor, "setup_logging", return_value=logging.getLogger("tips")),
+              patch.object(monitor, "_saved_bot_pair", return_value=("123:test", "456")),
               patch("app.sports.warm_up") as warm_up, patch("app.sports.close_browser") as close_browser,
-              patch("app.sports.lookup_sofascore", return_value=fin(3, 1)) as lookup,
+              patch("app.sports.lookup_sofascore", return_value=fin(3, 1, event_id=42, fixture_verified=True)) as lookup,
+              patch("notify.Bot._call", return_value={"ok": True}) as telegram,
               patch.object(App, "tick", check_due), self.assertLogs("tips", "INFO") as logs):
             monitor.main()
             monitor.main()
@@ -576,8 +591,14 @@ Arsenal v Chelsea"""
         warm_up.assert_called_once()
         close_browser.assert_called_once()
         self.assertEqual(lookup.call_count, 2)
-        for tid in (pending, unresolved):
-            self.assertEqual(tips.get(tid)["outcome"], "win")
+        self.assertEqual(tips.get(pending)["outcome"], "win")
+        self.assertEqual(tips.get(unresolved)["outcome"], "loss")
+        self.assertEqual(telegram.call_count, 2)
+        for call in telegram.call_args_list:
+            self.assertEqual((call.args[0], call.args[1]["chat_id"]), ("sendMessage", "456"))
+        messages = [call.args[1]["text"] for call in telegram.call_args_list]
+        self.assertTrue(any("Выигрыш" in message for message in messages))
+        self.assertTrue(any("Проигрыш" in message for message in messages))
         self.assertEqual(tips.checks(unresolved)[:len(earlier_checks)], earlier_checks)
         for tid, row in unchanged.items():
             self.assertEqual(tips.get(tid), row)

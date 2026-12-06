@@ -94,7 +94,8 @@ class SofaEsportsPageTests(unittest.TestCase):
         page = Mock(url=sports.SOFA_HOME)
         link = page.locator.return_value.first
         link.click.side_effect = lambda **_: setattr(page, "url", url)
-        page.locator.return_value.inner_text.side_effect = lambda **_: header(self.clock)
+        page.locator.return_value.first.count.return_value = 1
+        page.locator.return_value.first.inner_text.side_effect = lambda **_: header(self.clock)
         page.wait_for_timeout.side_effect = lambda ms: setattr(self, "clock", self.clock + ms / 1000)
         data = {"id": 91, "startTimestamp": self.start, "status": {"type": status},
                 "homeTeam": {"id": 11, "name": home}, "awayTeam": {"id": 22, "name": away},
@@ -104,7 +105,10 @@ class SofaEsportsPageTests(unittest.TestCase):
         def response(endpoint, *, timeout):
             self.assertGreater(timeout, 0)
             if endpoint.endswith("/esports-games"):
-                return Mock(ok=True, **{"json.return_value": {"games": games(self.clock)}})
+                payload = games(self.clock)
+                if payload == 403:
+                    return Mock(ok=False, status=403)
+                return Mock(ok=True, **{"json.return_value": {"games": payload}})
             self.assertTrue(endpoint.endswith("/event/91"))
             return Mock(ok=True, **{"json.return_value": {"event": data}})
 
@@ -129,6 +133,51 @@ class SofaEsportsPageTests(unittest.TestCase):
         self.assertIn("Raw match header: 'Loading'", output)
         self.assertIn("Read esports score: 2:0", output)
         self.assertNotIn("Timeout waiting for score element", output)
+
+    def test_forbidden_maps_endpoint_falls_back_to_visible_numbered_map_cards(self):
+        from settle import settle_leg
+
+        page_text = ("Prestige\n0 - 2\nFinished\nHAVU Gaming\n"
+                     "Map 1 - Mirage\nPrestige\n7\n-\n13\nHAVU Gaming\n"
+                     "Map 2\nWinner: HAVU Gaming")
+        with self.assertLogs("tips", "INFO") as logs:
+            event, = self.open_match("Prestige", "HAVU Gaming", lambda _: page_text, games=lambda _: 403,
+                                     map_number=2, map_score_number=1)
+        self.assertEqual((event["home_score"], event["away_score"]), (0, 2))
+        self.assertEqual(event["map_winners"], {1: 2, 2: 2})
+        self.assertEqual(event["map_scores"], {1: (7, 13)})
+        market = {"type": "map_result", "side": "away", "line": 2}
+        self.assertEqual(settle_leg({"market": market}, "esports", event)[0], "win")
+        market = {"type": "round_handicap", "side": "away", "line": -6.5, "period": "Map 1"}
+        self.assertEqual(settle_leg({"market": market}, "esports", event)[0], "loss")
+        output = "\n".join(logs.output)
+        self.assertLess(output.index("HTTP 403"), output.index("Raw HTML map results"))
+
+    def test_api_map_winner_is_preserved_when_html_fills_empty_scores(self):
+        game = SofaEsportsMapTests.game
+        games = lambda _: [game(1, 11, 22, {}, {}, 2), game(2, 11, 22, {}, {}, 2)]
+        page_text = "Game 2\nRed John\t19\nHokori\t27\nWinner: Red John"
+        with self.assertLogs("tips", "INFO"):
+            event, = self.open_match("Hokori", "Red John", lambda _: page_text, score=(0, 2),
+                                     category="dota-2", games=games, map_score_number=2)
+        self.assertEqual(event["map_winners"], {1: 2, 2: 2})
+        self.assertEqual(event["map_scores"], {2: (27, 19)})
+
+    def test_series_header_does_not_prove_map_results(self):
+        with self.assertLogs("tips", "INFO"):
+            event, = self.open_match("Prestige", "HAVU Gaming", lambda _: "Prestige\n0 - 2\nFinished\nHAVU Gaming",
+                                     score=(0, 2), games=lambda _: 403, map_number=2)
+        self.assertEqual(event.get("map_winners", {}), {})
+        self.assertEqual(event.get("map_scores", {}), {})
+        self.assertEqual(sports._visible_esports_maps("Map 1\nMap 2\nWinner: HAVU Gaming", event), {})
+
+    def test_complete_api_scores_do_not_read_the_html(self):
+        game = SofaEsportsMapTests.game
+        with self.assertLogs("tips", "INFO"):
+            event, = self.open_match("Prestige", "HAVU Gaming", lambda _: self.fail("read HTML with complete API"),
+                                     score=(0, 2), games=lambda _: [game(1, 11, 22, 8, 13, 2), game(2, 11, 22, 7, 13, 2)],
+                                     map_score_number=1)
+        self.assertEqual(event["map_scores"], {1: (8, 13), 2: (7, 13)})
 
     def test_dota_map_and_series_picks_settle_on_first_check(self):
         from app import App

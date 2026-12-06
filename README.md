@@ -91,12 +91,14 @@ search details. `data/monitor.log` keeps one line per message.
   and is not searched again automatically. The monitor sends one warning per affected post, with a link
   when available. Other tips can still be checked.
 - Once the lookup works again, stop the monitor and run `Reset.bat` on Windows (or run
-  `python monitor.py reset-unresolved`), then restart the monitor. This queues unresolved tips and posts
-  even if they're older than the normal startup scan. It keeps the check history and confirmed outcomes.
+  `python monitor.py reset-unresolved`). This checks saved unresolved tips immediately and queues
+  unparsed posts for the next monitor startup, even if they're older than the normal startup scan.
+  It keeps the check history and confirmed outcomes.
 - To check saved tips immediately, stop the monitor and double-click `CheckNow.bat` on Windows or run
   `python monitor.py check-now`. This logs the number of active pending and unresolved tips queued,
   ignores their scheduled check times, and runs one result-check pass without starting Telegram
-  monitoring or sending bot notifications. It updates the database but does not reprocess photos.
+  monitoring. Both commands send newly settled results to the paired Telegram chat. `check-now`
+  does not reprocess photos.
 - Postponed and still not played after the retries: Void. Cancelled/abandoned: Void.
 - Every check is stored with time, source and status (status-change history).
 
@@ -123,6 +125,8 @@ search details. `data/monitor.log` keeps one line per message.
   Other volleyball markets are not settled automatically.
 - Esports match winner, total maps and series map handicaps use the series score. Numbered map winners
   and round handicaps use the confirmed winner or round score of that map, never the series score.
+  If SofaScore's API does not provide map data, the monitor uses explicitly numbered results on the
+  opened match page. A series score alone cannot confirm a map pick.
 - Unknown on purpose: next-goal picks whose scoring team cannot be determined from the final score,
   esports round totals and kills, a match-winner bet on a drawn esports series, other period markets,
   corners, cards, team totals,
