@@ -26,7 +26,8 @@ SOFA = {"football": "football", "basketball": "basketball", "handball": "handbal
         "tennis": "tennis", "esports": "esports", "american_football": "american-football", "baseball": "baseball",
         "volleyball": "volleyball", "table_tennis": "table-tennis"}
 SOFA_SPORT = {slug: sport for sport, slug in SOFA.items()}
-_SOFA_SPORT_ALIASES = {"counter-strike": "esports", "counterstrike": "esports", "cs2": "esports"}
+_SOFA_SPORT_ALIASES = {"counter-strike": "esports", "counterstrike": "esports", "cs2": "esports",
+                       "dota-2": "esports", "dota2": "esports"}
 
 
 def _sofa_sport_slug(sport):
@@ -363,6 +364,10 @@ def _parse_sofa(data, sport_slug):
                 for number in range(1, 5)
             }
         tournament = ev.get("tournament") or {}
+        if sport == "esports":
+            category = tournament.get("category") or ev.get("category") or {}
+            if any(norm(category.get(key)).replace(" ", "") == "dota2" for key in ("name", "slug")):
+                period_scores["esports_game"] = "dota2"
         women = any(WOMEN_TAGS.search(norm(t.get("name"))) for t in (tournament, tournament.get("uniqueTournament") or {}))
         out.append({"home": home, "away": away, "home_team_id": home_team_id, "away_team_id": away_team_id,
                     "start": ev.get("startTimestamp"), "women": women,
@@ -1157,7 +1162,8 @@ def _search_sofa_page(sport, home, away, aliases, today, event_id, deadline, *, 
         if match:
             day = selected_day(links, match)
             historical_match = bool(day and not _sofa_day_allowed(day, post_day or today, _SOFA_EXACT_TEAM))
-            extra = {"include_maps": True} if map_number or map_score_number else {}
+            extra = {key: value for key, value in (("map_number", map_number),
+                                                   ("map_score_number", map_score_number)) if value}
             if match[3] == "esports" and day:
                 extra["display_day"] = day
             events = _open_sofa_result(page, scope, match, deadline, show_browser=show_browser, expected_id=event_id,
@@ -1190,13 +1196,15 @@ def _sofa_linked_id(url):
     return match[1] if match else None
 
 
-def _sofa_map_results(page, event, deadline):
+def _sofa_map_results(page, event, deadline, *, read_games=None):
     from playwright.sync_api import Error
 
     try:
         response = page.request.get(f"{SOFA_HOME}api/v1/event/{event['event_id']}/esports-games",
                                     timeout=_sofa_wait_ms(deadline, 3000))
         try:
+            if read_games:
+                return read_games(response, event)
             games = response.json().get("games") if response.ok else None
         finally:
             response.dispose()
@@ -1282,7 +1290,10 @@ def _parse_sofa_map_results(games, event):
             continue
         if reversed_teams:
             game_score = tuple(reversed(game_score))
-        if game_score[0] == game_score[1] or winner != (1 if game_score[0] > game_score[1] else 2):
+        # Dota 2's map scores are kills, not the condition that decides the winner.
+        if event.get("esports_game") != "dota2" and (
+            game_score[0] == game_score[1] or winner != (1 if game_score[0] > game_score[1] else 2)
+        ):
             return {}
         map_scores[number] = game_score
     if (winners.count(1), winners.count(2)) != scores:
@@ -1297,44 +1308,70 @@ def _parse_sofa_map_winners(games, event):
     return _parse_sofa_map_results(games, event).get("map_winners", {})
 
 
-def _finished_esports_card(text, event_id, display_day):
+def _finished_esports_card(text, event_id, display_day, start=None):
     """Read one finished series header, not scores from the search list or other fixtures."""
+    text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
     team = r"(?=[^\n]*[^\W\d_])[\w][\w .'’&()+-]{0,79}"
-    score = r"(?P<hs>\d{1,2})\s*[-–—:]\s*(?P<as>\d{1,2})"
+    hs, aw = r"(?P<hs>\d{1,2})", r"(?P<as>\d{1,2})"
+    score = rf"{hs}(?:\s*[-–—−:：]\s*|\n){aw}"
+    final = r"(?:Finished|Full[ -]time|Ended)"
     matches = []
-    for middle in (rf"{score}\s*\n\s*Finished\s*\n\s*(?P<away>{team})",
-                   rf"{score}\s*\n\s*(?P<away>{team})\s*\n\s*Finished",
-                   rf"(?P<away>{team})\s*\n\s*{score}\s*\n\s*Finished"):
-        card = rf"(?im)^[ \t]*(?P<home>{team})\s*\n\s*{middle}"
-        card += (r"\s*\n\s*(?P<date>\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})[ \t\n•·,]+"
-                 r"(?P<clock>\d{1,2}:\d{2})(?:[ \t]*(?P<meridiem>am|pm))?\b")
-        matches.extend(re.finditer(card, text))
+    for middle in (rf"{score}\n{final}\n(?P<away>{team})",
+                   rf"{score}\n(?P<away>{team})\n{final}",
+                   rf"(?P<away>{team})\n{score}\n{final}",
+                   rf"{hs}\n{final}\n{aw}\n(?P<away>{team})"):
+        matches.extend(re.finditer(rf"(?im)^(?P<home>{team})\n{middle}$", text))
     if len(matches) != 1:
         return None
     m = matches[0]
-    kickoffs = set()
-    meridiem = m["meridiem"]
-    time_value = f"{m['clock']} {meridiem.upper()}" if meridiem else m["clock"]
-    time_format = "%I:%M %p" if meridiem else "%H:%M"
-    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y"):
-        try:
-            kickoff = datetime.strptime(f"{m['date']} {time_value}", f"{fmt} {time_format}")
-        except ValueError:
-            continue
-        if display_day is None or kickoff.date() == display_day:
-            kickoffs.add(kickoff)
-    if len(kickoffs) != 1:
+    home_score, away_score = int(m["hs"]), int(m["as"])
+    if not home_score + away_score:
         return None
-    kickoff, = kickoffs
+    # With no provider kickoff, the visible card must independently identify the match date.
+    date_line = text[m.end():].lstrip("\n").split("\n", 2)
+    kickoff_text = "\n".join(date_line[:2])
+    if (date_match := _RESULT_DATE.match(kickoff_text)) and re.search(r"\d{4}", date_match[0]):
+        value = date_match[0].replace(",", "")
+        days = set()
+        for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d.%m.%Y",
+                    "%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y"):
+            try:
+                days.add(datetime.strptime(value, fmt).date())
+            except ValueError:
+                continue
+        expected_day = _local_day(start) if start else display_day
+        if expected_day:
+            days &= {expected_day}
+        if len(days) != 1:
+            return None
+        if not start:
+            day, = days
+            clock = re.match(r"[\s•·,]+(\d{1,2}:\d{2})(?:[ \t]*(am|pm))?\b",
+                             kickoff_text[date_match.end():], flags=re.I)
+            if clock:
+                try:
+                    when = datetime.strptime(" ".join(v for v in clock.groups() if v),
+                                             "%I:%M %p" if clock[2] else "%H:%M").time()
+                    start = datetime.combine(day, when).timestamp()
+                except ValueError:
+                    return None
+    if not start:
+        return None
     return {"home": m["home"].strip(), "away": m["away"].strip(),
-            "start": kickoff.timestamp(), "event_id": int(event_id), "sport": "esports",
+            "start": start, "event_id": int(event_id), "sport": "esports",
             "women": False, "status": "Finished", "void": False, "postponed": False,
-            "home_score": int(m["hs"]), "away_score": int(m["as"]), "source": "SofaScore (esports)",
+            "home_score": home_score, "away_score": away_score, "source": "SofaScore (esports)",
             "detail": "Finished"}
 
 
-def _open_sofa_result(page, scope, match, deadline, *, show_browser, expected_id=None, include_maps=False,
-                      display_day=None):
+def _has_esports_series_score(result):
+    scores = (result.get("home_score"), result.get("away_score"))
+    return (result["status"] == "Finished" and all(type(score) is int and score >= 0 for score in scores)
+            and sum(scores) > 0)
+
+
+def _open_sofa_result(page, scope, match, deadline, *, show_browser, expected_id=None, map_number=None,
+                      map_score_number=None, display_day=None):
     from playwright.sync_api import Error, TimeoutError as BrowserTimeout
 
     log = logging.getLogger("tips")
@@ -1360,10 +1397,19 @@ def _open_sofa_result(page, scope, match, deadline, *, show_browser, expected_id
     completed_maps = {}
     opened = False
     fetched = False
+    parsed = result = None
+    evidence = {}
+    opened_url = None
+    next_map_fetch = 0
+
+    def score_evidence(source, raw):
+        if evidence.get(source) != raw:
+            evidence[source] = raw
+            log.info("[Debug] Raw %s: %r", source, raw)
 
     def on_request(request):
         route = details_url.fullmatch(request.url)
-        if opened and route and (selected_id is None or selected_id == route[1]) and (include_maps or not route["maps"]):
+        if opened and route and (selected_id is None or selected_id == route[1]):
             requests[request] = (route[1], bool(route["maps"]))
 
     def on_finished(request):
@@ -1381,49 +1427,71 @@ def _open_sofa_result(page, scope, match, deadline, *, show_browser, expected_id
             try:
                 data = response.json().get("event") or {}
                 if str(data.get("id")) == event_id:
+                    if slug == "esports":
+                        score_evidence("event score fields", {k: data.get(k) for k in ("status", "homeScore", "awayScore")})
                     return data
             except (Error, ValueError, AttributeError):
                 pass
         return None
 
     def read_visible_result(opened_id, limit, parsed):
-        if slug != "esports" or not opened_id or _sofa_linked_id(page.url) != opened_id:
-            return None
         try:
             visible = page.locator("body").inner_text(timeout=_sofa_wait_ms(limit, 500))
-        except (Error, concurrent.futures.TimeoutError):
+        except (Error, concurrent.futures.TimeoutError) as exc:
+            if _is_target_closed_error(exc):
+                raise
+            score_evidence("match header", "(not readable)")
             return None
-        fallback = _finished_esports_card(visible, opened_id, display_day)
+        lines = [line for line in visible.splitlines() if line.strip()]
+        header = "\n".join(lines[:16])
+        if parsed:
+            names = {norm(parsed[side]) for side in ("home", "away")}
+            index = next((i for i, line in enumerate(lines) if norm(line) in names), 0)
+            header = "\n".join(lines[index:index + 12])
+        score_evidence("match header", header[:900])
+        if not opened_id or not is_match_page(page.url):
+            return None
+        if _sofa_linked_id(page.url) != opened_id and not (parsed and str(parsed["event_id"]) == opened_id):
+            return None
+        fallback = _finished_esports_card(header if parsed else visible, opened_id, display_day,
+                                         parsed["start"] if parsed else None)
         if fallback and parsed is not None:
-            names = (parsed["home"], parsed["away"])
-            visible_names = (fallback["home"], fallback["away"])
-            if not _sofa_pair_rank(tuple(_sofa_name(name, sport=slug) for name in names),
-                                   tuple(_sofa_name(name, sport=slug) for name in visible_names), sport=slug):
+            names = tuple(_sofa_name(parsed[side], sport=slug) for side in ("home", "away"))
+            visible_names = tuple(_sofa_name(fallback[side], sport=slug) for side in ("home", "away"))
+            direct = _sofa_pair_rank(names, visible_names, sport=slug)
+            reverse = _sofa_pair_rank(names, visible_names[::-1], sport=slug)
+            if direct == reverse:
                 return None
-            if parsed["status"] == "Finished" and any(
-                parsed[key] is not None and parsed[key] != fallback[key] for key in ("home_score", "away_score")
-            ):
+            scores = fallback["home_score"], fallback["away_score"]
+            if reverse > direct:
+                scores = scores[::-1]
+            if parsed["status"] == "Finished" and any(parsed[key] not in (None, 0, score)
+                                                      for key, score in zip(("home_score", "away_score"), scores)):
                 return None
-            if parsed.get("start") and _local_day(parsed["start"]) != _local_day(fallback["start"]):
-                return None
-            return dict(parsed, status="Finished", start=parsed["start"] or fallback["start"],
-                        home_score=fallback["home_score"], away_score=fallback["away_score"], detail="Finished")
+            return dict(parsed, status="Finished", start=fallback["start"], home_score=scores[0], away_score=scores[1],
+                        detail="Finished")
         return fallback
+
+    def read_games(response, result):
+        games = response.json().get("games") if response is not None and response.ok else None
+        score_evidence("esports-games", repr(games)[:1200] if games is not None
+                       else f"HTTP {response.status}" if response is not None else "(no response)")
+        return _parse_sofa_map_results(games, result)
 
     def read_captured_map_results(opened_id, result):
         for request in completed_maps.pop(opened_id, ()):
             try:
-                response = request.response()
-                games = response.json().get("games") if response is not None and response.ok else None
-            except (Error, ValueError, AttributeError):
-                continue
-            if parsed := _parse_sofa_map_results(games, result):
-                return parsed
+                if maps := read_games(request.response(), result):
+                    return maps
+            except (Error, ValueError, AttributeError) as exc:
+                if _is_target_closed_error(exc):
+                    raise
+                score_evidence("esports-games", str(exc)[:300])
         return {}
 
-    def read_map_results(opened_id, result, limit):
-        return (read_captured_map_results(opened_id, result) or _sofa_map_results(page, result, limit)
-                or read_captured_map_results(opened_id, result))
+    def has_requested_maps(result):
+        return ((not map_number or map_number in result.get("map_winners", {}))
+                and (not map_score_number or map_score_number in result.get("map_scores", {})))
 
     until = min(deadline, time.monotonic() + SOFA_PAGE_TIMEOUT_MS / 1000)
     verified = False
@@ -1448,6 +1516,11 @@ def _open_sofa_result(page, scope, match, deadline, *, show_browser, expected_id
                 verified = _wait_for_sofa_verification(page, show_browser=show_browser, deadline=deadline)
                 until = min(deadline, time.monotonic() + SOFA_PAGE_TIMEOUT_MS / 1000)
             if is_match_page(page.url):
+                if opened_url is None:
+                    opened_url = page.url
+                    log.info("[Debug] Opened match page: %s", opened_url)
+                    if slug == "esports":
+                        until = min(deadline, time.monotonic() + SOFA_PAGE_TIMEOUT_MS / 1000)
                 opened_id = selected_id or _sofa_linked_id(page.url)
                 response_id = opened_id or (next(iter(completed)) if len(completed) == 1 else None)
                 pending = completed.get(response_id, [])
@@ -1457,7 +1530,7 @@ def _open_sofa_result(page, scope, match, deadline, *, show_browser, expected_id
                         event = read_event(request.response(), response_id)
                         if event:
                             break
-                    if not event and opened_id and not fetched and (opened_id, False) not in requests.values():
+                    if not event and not parsed and opened_id and not fetched and (opened_id, False) not in requests.values():
                         # A cached navigation may not issue a new event request.
                         fetched = True
                         budget = 3000 if slug == "esports" else SOFA_PAGE_TIMEOUT_MS
@@ -1474,33 +1547,44 @@ def _open_sofa_result(page, scope, match, deadline, *, show_browser, expected_id
                 finally:
                     pending.clear()
                 if is_match_page(page.url):
-                    results = _parse_sofa({"events": [event]}, slug) if event else []
-                    parsed = results[0] if results else None
-                    incomplete = (parsed is None or (not parsed["void"] and not parsed["postponed"]
-                                  and (parsed["status"] != "Finished" or any(
-                                      parsed[key] is None for key in ("start", "home_score", "away_score")
-                                  ))))
-                    if incomplete:
-                        if visible := read_visible_result(opened_id, until, parsed):
-                            results = [visible]
-                    for result in results:
-                        result["match_url"] = page.url
-                        if (include_maps and result["sport"] == "esports" and result["status"] == "Finished"
-                                and not result["void"] and None not in (result["home_score"], result["away_score"])):
-                            result.update(read_map_results(str(result["event_id"]), result, until))
-                    if results:
-                        return results
+                    if event and (events := _parse_sofa({"events": [event]}, slug)):
+                        parsed = events[0]
+                    if parsed and (slug != "esports" or parsed["void"] or parsed["postponed"]):
+                        return [dict(parsed, match_url=page.url)]
+                    if slug == "esports":
+                        if result is None or not result["start"] or not _has_esports_series_score(result):
+                            if parsed and parsed["start"] and _has_esports_series_score(parsed):
+                                result = parsed
+                            else:
+                                result = read_visible_result(opened_id or response_id, until, parsed) or parsed
+                        if result:
+                            result["match_url"] = page.url
+                        if result and result["start"] and _has_esports_series_score(result):
+                            result_id = str(result["event_id"])
+                            result.update(read_captured_map_results(result_id, result))
+                            if (not has_requested_maps(result) and time.monotonic() >= next_map_fetch
+                                    and (result_id, True) not in requests.values()):
+                                result.update(_sofa_map_results(page, result, until, read_games=read_games))
+                                next_map_fetch = time.monotonic() + 1
+                            if has_requested_maps(result):
+                                log.info("[Debug] Read esports score: %s:%s; map winners=%s; map scores=%s",
+                                         result["home_score"], result["away_score"],
+                                         result.get("map_winners", {}), result.get("map_scores", {}))
+                                return [result]
             page.wait_for_timeout(_sofa_wait_ms(until, 250))
     except (BrowserTimeout, concurrent.futures.TimeoutError) as exc:
+        wanted = ("finished series header with both teams, a non-zero map count and a verified kickoff"
+                  if slug == "esports" else "match event")
+        if result and result["start"] and _has_esports_series_score(result):
+            wanted = f"winner of map {map_number}" if map_number else f"score of map {map_score_number}"
+        log.warning("[Debug] Timeout waiting for score element: expected %s; found %r; API error=%s; URL=%s",
+                    wanted, evidence, api_error, page.url)
+        if result and is_match_page(page.url):
+            return [result]
         if not _sofa_time_left(deadline):
             raise concurrent.futures.TimeoutError from exc
         if isinstance(api_error, SofaBrowserError):
             raise api_error from exc
-        try:
-            title = page.locator("head > title").text_content(timeout=500)
-        except BrowserTimeout:
-            title = None
-        log.warning('[Debug] Result timed out after 10s: title="%s"; URL=%s', title or "(unavailable)", page.url)
         raise SofaBrowserError("Истёк лимит загрузки страницы результата SofaScore (10 секунд).") from exc
     finally:
         page.remove_listener("request", on_request)
@@ -1626,8 +1710,10 @@ def lookup_sofascore(sport, home, away, start_ts=None, now=None, aliases=None, *
         return dict(base, detail=f"Открытый матч SofaScore начался {_local_day(event['start']):%d.%m.%Y}: вне окна "
                                  f"{_sofa_window(anchor)} (±{SOFA_DATE_WINDOW_DAYS} дня от даты поста).")
     result = dict(event, swapped=reverse > direct, match_score=1.0)
-    if result["status"] == "Finished" and not result.get("void") and (
-            result.get("home_score") is None or result.get("away_score") is None):
+    missing_final = result["status"] == "Finished" and not result.get("void") and (
+        not _has_esports_series_score(result) if result["sport"] == "esports"
+        else None in (result.get("home_score"), result.get("away_score")))
+    if missing_final:
         result["detail"] = "Матч завершён, но SofaScore пока не опубликовал итоговый счёт."
     elif result["status"] == "Unknown":
         result["detail"] = ("Матч перенесён; жду обновления SofaScore." if result.get("postponed")
@@ -1637,8 +1723,7 @@ def lookup_sofascore(sport, home, away, start_ts=None, now=None, aliases=None, *
         ttl = _SOFA_CACHE_TTL.get(event["status"], 0)
         if event["status"] == "Upcoming":
             ttl = min(ttl, event["start"] - now)
-        if event["status"] == "Finished" and not (
-                event.get("void") or all(event.get(field) is not None for field in ("home_score", "away_score"))):
+        if missing_final:
             ttl = 0
         if ttl > 0:
             entry = (time.monotonic() + ttl, event)

@@ -1,4 +1,4 @@
-import os, sys, time, unittest
+import logging, os, sys, time, unittest
 from concurrent.futures import Future, TimeoutError
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -79,6 +79,101 @@ class SofaEsportsMapTests(unittest.TestCase):
         conflicted, = sports._parse_sofa({"events": [raw]}, "esports")
         self.assertIsNone(conflicted["home_score"])
 
+
+class SofaEsportsPageTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = 100.0
+        self.start = int(datetime(2026, 11, 18, 20, 45).timestamp())
+        self.enterContext(patch.object(sports.time, "monotonic", side_effect=lambda: self.clock))
+        self.enterContext(patch.object(sports, "_sofa_cache", {}))
+
+    def open_match(self, home, away, header, *, score=(0, 0), category="counter-strike", games=None,
+                   map_number=None, map_score_number=None, status="finished"):
+        href = f"/esports/match/{home.lower()}-{away.lower()}/teams#id:91"
+        url = sports.SOFA_HOME.rstrip("/") + href
+        page = Mock(url=sports.SOFA_HOME)
+        link = page.locator.return_value.first
+        link.click.side_effect = lambda **_: setattr(page, "url", url)
+        page.locator.return_value.inner_text.side_effect = lambda **_: header(self.clock)
+        page.wait_for_timeout.side_effect = lambda ms: setattr(self, "clock", self.clock + ms / 1000)
+        data = {"id": 91, "startTimestamp": self.start, "status": {"type": status},
+                "homeTeam": {"id": 11, "name": home}, "awayTeam": {"id": 22, "name": away},
+                "homeScore": {"current": score[0]}, "awayScore": {"current": score[1]},
+                "tournament": {"category": {"slug": category}}}
+
+        def response(endpoint, *, timeout):
+            self.assertGreater(timeout, 0)
+            if endpoint.endswith("/esports-games"):
+                return Mock(ok=True, **{"json.return_value": {"games": games(self.clock)}})
+            self.assertTrue(endpoint.endswith("/event/91"))
+            return Mock(ok=True, **{"json.return_value": {"event": data}})
+
+        page.request.get.side_effect = response
+        events = sports._open_sofa_result(page, page, ("match", href, url, "esports"), self.clock + 30,
+                                          show_browser=False, map_number=map_number,
+                                          map_score_number=map_score_number)
+        self.assertEqual(page.remove_listener.call_count, 3)
+        return events
+
+    def test_cs2_waits_for_split_series_header_and_delayed_map_scores(self):
+        game = SofaEsportsMapTests.game
+        header = "MOUZ\n0\n-\n2\nFull time\nEternal Fire\n18 Nov 2026 • 20:45"
+        with self.assertLogs("tips", "INFO") as logs:
+            result, = self.open_match("Eternal Fire", "MOUZ", lambda clock: header if clock >= 102 else "Loading",
+                                      games=lambda clock: [game(1, 11, 22, 13, 9, 1), game(2, 22, 11, 8, 13, 2)]
+                                      if clock >= 103 else [], map_score_number=2)
+        self.assertEqual((result["status"], result["home_score"], result["away_score"]), ("Finished", 2, 0))
+        self.assertEqual(result["map_scores"], {1: (13, 9), 2: (13, 8)})
+        output = "\n".join(logs.output)
+        self.assertIn("[Debug] Opened match page:", output)
+        self.assertIn("Raw match header: 'Loading'", output)
+        self.assertIn("Read esports score: 2:0", output)
+        self.assertNotIn("Timeout waiting for score element", output)
+
+    def test_dota_map_and_series_picks_settle_on_first_check(self):
+        from app import App
+
+        game = SofaEsportsMapTests.game
+        now = self.start + 3600
+        app = App({}, logging.getLogger("tips"), None, Path(self.enterContext(TemporaryDirectory())) / "tips.db")
+        self.addCleanup(app.store.close)
+        data = {"home": "Hokori", "away": "Red John", "sport": "esports", "event_time": self.start}
+        map_tip, _ = app.tips.upsert(1, 2, 0, "Dota", dict(data, market={"type": "map_result", "side": "away", "line": 2}),
+                                     "", "", self.start, now)
+        series_tip, _ = app.tips.upsert(1, 3, 0, "Dota", dict(data, market={"type": "1x2", "side": "home"}),
+                                        "", "", self.start, now)
+        self.assertEqual(app.tips.get(map_tip)["outcome"], "pending")
+        self.assertEqual(app.tips.get(series_tip)["outcome"], "pending")
+
+        # The header is final before the API status, and the second map's winner has fewer kills.
+        def search(*args, map_number=None, **kwargs):
+            return self.open_match("Hokori", "Red John", lambda _: "Hokori\n0:2\nFinished\nRed John",
+                                   score=(0, 1), category="dota-2", status="inprogress",
+                                   games=lambda _: [game(1, 11, 22, 24, 30, 2), game(2, 22, 11, 19, 27, 1)],
+                                   map_number=map_number)
+
+        with patch.object(sports, "_search_sofa", side_effect=search), self.assertLogs("tips", "INFO") as logs:
+            self.assertCountEqual(app.tick(now), [(map_tip, "win"), (series_tip, "loss")])
+        for tip, outcome in ((map_tip, "win"), (series_tip, "loss")):
+            row = app.tips.get(tip)
+            self.assertEqual((row["event_status"], row["outcome"]), ("Finished", outcome))
+        self.assertIn("map scores={1: (24, 30), 2: (27, 19)}", "\n".join(logs.output))
+
+    def test_missing_score_times_out_with_observed_header_and_remains_unconfirmed(self):
+        with self.assertLogs("tips", "INFO") as logs:
+            result, = self.open_match("Prestige", "HAVU Gaming", lambda _: "Prestige\nLoading\nHAVU Gaming")
+        self.assertAlmostEqual(self.clock, 110.0, places=2)
+        self.assertFalse(sports._has_esports_series_score(result))
+        output = "\n".join(logs.output)
+        self.assertIn("Timeout waiting for score element: expected finished series header", output)
+        self.assertIn("Prestige\\nLoading\\nHAVU Gaming", output)
+
+    def test_visible_header_without_provider_kickoff_requires_unambiguous_date(self):
+        header = "KAMUI\n2:0\nFinished\nYoung TigeRES"
+        self.assertIsNone(sports._finished_esports_card(header, "91", None))
+        self.assertIsNone(sports._finished_esports_card(header + "\n11/12/2026 8:45 PM", "91", None))
+        result = sports._finished_esports_card(header + "\nNov 18, 2026 • 8:45 PM", "91", date(2026, 11, 18))
+        self.assertEqual(result["start"], self.start)
 
 class SportsLookupTests(unittest.TestCase):
     def test_finished_football_retains_distinct_halftime_and_regulation_scores(self):
