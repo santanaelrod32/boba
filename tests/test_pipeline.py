@@ -534,6 +534,54 @@ Arsenal v Chelsea"""
             self.assertEqual(restarted.tick(now), [(tid, "win")])
             self.assertEqual(lookup.call_count, 2)
 
+    def test_check_now_cli_processes_only_active_pending_and_unresolved_tips(self):
+        self.addCleanup(self.app.store.close)
+        self.feed.state["Arsenal"] = up()
+        pending = self.post(TIP)[1][0]
+        unresolved = self.post(TIP.replace("Over 2.5", "Under 4.5"), msg_id=2)[1][0]
+        tips = self.app.tips
+        tips.update(unresolved, event_status="unresolved", outcome="unknown", next_check_at=None)
+        earlier_checks = tips.checks(unresolved)
+        now = T0 + H
+        self.assertGreater(tips.get(pending)["next_check_at"], now)
+
+        unchanged = {}
+        for msg_id, outcome, status, active in [
+            (3, "win", "Finished", 1), (4, "unknown", "Finished", 1), (5, "pending", "Upcoming", 0),
+        ]:
+            tid, _ = tips.upsert(-100, msg_id, 0, "Chan A", {}, "", "", T0, T0)
+            tips.update(tid, outcome=outcome, event_status=status, active=active)
+            unchanged[tid] = tips.get(tid)
+
+        tick = App.tick
+
+        def check_due(app, at):
+            self.assertEqual(at, now)
+            self.assertCountEqual(app.tips.due(now), [pending, unresolved])
+            for tid in (pending, unresolved):
+                self.assertEqual(app.tips.get(tid)["next_check_at"], now)
+            return tick(app, at)
+
+        with (patch.object(monitor, "DATA", self.dir), patch.object(sys, "argv", ["monitor.py", "check-now"]),
+              patch.object(monitor.time, "time", return_value=now), patch.object(monitor, "load_config", return_value={}),
+              patch.object(monitor, "setup_logging", return_value=logging.getLogger("tips")),
+              patch("app.sports.warm_up") as warm_up, patch("app.sports.close_browser") as close_browser,
+              patch("app.sports.lookup_sofascore", return_value=fin(3, 1)) as lookup,
+              patch.object(App, "tick", check_due), self.assertLogs("tips", "INFO") as logs):
+            monitor.main()
+            monitor.main()
+
+        self.assertTrue(any("поставлено прогнозов: 2." in msg for msg in logs.output))
+        self.assertTrue(any("поставлено прогнозов: 0." in msg for msg in logs.output))
+        warm_up.assert_called_once()
+        close_browser.assert_called_once()
+        self.assertEqual(lookup.call_count, 2)
+        for tid in (pending, unresolved):
+            self.assertEqual(tips.get(tid)["outcome"], "win")
+        self.assertEqual(tips.checks(unresolved)[:len(earlier_checks)], earlier_checks)
+        for tid, row in unchanged.items():
+            self.assertEqual(tips.get(tid), row)
+
     def test_legacy_unresolved_photo_is_rechecked_only_when_ocr_finds_a_bet(self):
         self.app.custom_lookup = False
         self.app.store.record(-100, "Chan A", 406, "", "d", "photo.jpg", T0, now=T0)

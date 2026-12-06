@@ -29,6 +29,7 @@ HELP = """Команды:
   check         проверить доступ к каналам из config.toml
   run           запустить мониторинг (остановка: Ctrl+C)
   stats         показать статистику каналов
+  check-now     сразу проверить ожидающие и нерешённые прогнозы (сначала останови бота)
   reset-unresolved  поставить нерешённые прогнозы на повторную проверку (сначала останови бота)
   backup        создать зашифрованную копию базы
   backup-key    показать ключ восстановления
@@ -326,6 +327,27 @@ def cmd_reset_unresolved():
     finally:
         app.store.close()
     print(f"На повторную проверку: прогнозов — {tips}, публикаций без распознанной ставки — {posts}.")
+
+def cmd_check_now():
+    import sports
+    if not (DATA / "tips.db").is_file():
+        raise SystemExit("База data/tips.db не найдена: проверять нечего.")
+    cfg = load_config(required=False)
+    log = setup_logging(DATA / "monitor.log")
+    app = offline_app(cfg)
+    try:
+        now = int(time.time())
+        queued = app.tips.queue_immediate_checks(now)
+        log.info("На немедленную проверку поставлено прогнозов: %s.", queued, extra={"standalone": True})
+        if queued:
+            try:
+                sports.warm_up(show_browser=cfg.get("show_browser", sports.SHOW_BROWSER),
+                               profile_path=cfg.get("chrome_profile_path"))
+                app.tick(now)
+            finally:
+                sports.close_browser()
+    finally:
+        app.store.close()
 
 def pending_text(app):
     import notify
@@ -728,6 +750,8 @@ def main():
                 time.sleep(15)
     elif cmd == "stats":
         print(offline_app(load_config(required=False)).all_stats_text())
+    elif cmd == "check-now":
+        cmd_check_now()
     elif cmd == "reset-unresolved":
         cmd_reset_unresolved()
     elif cmd == "backup":

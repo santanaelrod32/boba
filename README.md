@@ -93,6 +93,10 @@ search details. `data/monitor.log` keeps one line per message.
 - Once the lookup works again, stop the monitor and run `Reset.bat` on Windows (or run
   `python monitor.py reset-unresolved`), then restart the monitor. This queues unresolved tips and posts
   even if they're older than the normal startup scan. It keeps the check history and confirmed outcomes.
+- To check saved tips immediately, stop the monitor and double-click `CheckNow.bat` on Windows or run
+  `python monitor.py check-now`. This logs the number of active pending and unresolved tips queued,
+  ignores their scheduled check times, and runs one result-check pass without starting Telegram
+  monitoring or sending bot notifications. It updates the database but does not reprocess photos.
 - Postponed and still not played after the retries: Void. Cancelled/abandoned: Void.
 - Every check is stored with time, source and status (status-change history).
 

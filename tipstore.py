@@ -98,11 +98,19 @@ class TipStore:
 
     def reset_unresolved(self, now):
         with self.db:
-            cur = self.db.execute(
-                "UPDATE tips SET event_status='Unknown', status_checked_at=NULL, outcome='pending',"
-                " outcome_source=NULL, settled_at=NULL, first_check_at=?, next_check_at=?, retries=0"
-                " WHERE active=1 AND event_status='unresolved' AND outcome IN ('pending','unknown')", (now, now))
-            return cur.rowcount
+            return self._reset_unresolved(now)
+
+    def _reset_unresolved(self, now):
+        return self.db.execute(
+            "UPDATE tips SET event_status='Unknown', status_checked_at=NULL, outcome='pending',"
+            " outcome_source=NULL, settled_at=NULL, first_check_at=?, next_check_at=?, retries=0"
+            " WHERE active=1 AND event_status='unresolved' AND outcome IN ('pending','unknown')", (now, now)).rowcount
+
+    def queue_immediate_checks(self, now):
+        with self.db:
+            self._reset_unresolved(now)
+            return self.db.execute(
+                "UPDATE tips SET next_check_at=? WHERE active=1 AND outcome='pending'", (now,)).rowcount
 
     def due(self, now):
         return [r["id"] for r in self.db.execute(
