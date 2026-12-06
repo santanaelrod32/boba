@@ -66,10 +66,36 @@ class PipelineTests(unittest.TestCase):
     def test_new_tip_is_sent_once(self):
         self.feed.state["Arsenal"] = up()
         res, sent = self.post(TIP)
-        self.assertEqual((res, len(sent), len(self.bot.sent)), ("new", 1, 1))
+        self.assertEqual((res, len(sent), len(self.bot.sent)), ("new", 1, 2))
         self.assertIn("\u041f\u0440\u0435\u0434\u0441\u0442\u043e\u0438\u0442", self.bot.sent[0])
-        self.assertEqual(self.post(TIP)[0], "unchanged"); self.assertEqual(len(self.bot.sent), 1)
+        self.assertEqual(self.post(TIP)[0], "unchanged"); self.assertEqual(len(self.bot.sent), 2)
         tip = self.app.tips.get(sent[0]); self.assertEqual(tip["next_check_at"], T0 + 5 * H)
+
+    def test_pending_notice_is_sent_once_per_tip_with_the_saved_schedule(self):
+        from notify import when
+
+        kickoff = T0 + 10 * H
+        self.feed.state["Arsenal"] = up(kickoff)
+        _, (tid,) = self.post(TIP)
+        schedule = self.app.tips.get(tid)["next_check_at"]
+
+        self.reopen_app()
+        self.assertEqual(self.app.tick(schedule), [(tid, "pending")])
+        self.post(TIP.replace("1.90", "1.95"), now=schedule + 1)
+
+        pending = [text for text in self.bot.sent if text.startswith("⏳ Прогноз добавлен в ожидание:")]
+        self.assertEqual(pending, [
+            "⏳ Прогноз добавлен в ожидание: Arsenal — Chelsea. Канал: Chan A. "
+            f"Начало: {when(kickoff, self.app.tz)}. Проверка запланирована на {when(schedule, self.app.tz)}."
+        ])
+
+    def test_distinct_pending_tips_for_the_same_fixture_each_send_an_alert(self):
+        self.feed.state["Arsenal"] = dict(up(), event_id=42, fixture_verified=True, sport="football")
+        self.post(TIP)
+        self.post(TIP.replace("Over 2.5", "Under 3.5"), msg_id=2)
+        pending = [text for text in self.bot.sent if text.startswith("⏳ Прогноз добавлен в ожидание:")]
+        self.assertEqual(len(pending), 2)
+        self.assertEqual(sum("Новый прогноз" in text for text in self.bot.sent), 1)
 
     def test_text_only_post_does_not_run_ocr_or_search(self):
         with (patch.object(self.app, "ocr") as ocr, patch.object(self.app, "lookup") as lookup,
@@ -107,7 +133,8 @@ class PipelineTests(unittest.TestCase):
         self.app.ocr = lambda path: (SLIP, "")
         self.feed.state["Hapoel Ashkelon"] = SOFA_LIVE
         tid, = self.post("", image="slip.jpg")[1]
-        msg, = self.bot.sent
+        msg, pending = self.bot.sent
+        self.assertTrue(pending.startswith("⏳ Прогноз добавлен в ожидание:"))
         self.assertIn("Футбол", msg)
         self.assertIn("Начало: 18.11.2026 20:45", msg)
         self.assertIn("Двойной шанс X2 (Hapoel Bnei Kuseife или ничья)", msg)
@@ -144,8 +171,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.post(TIP, msg_id=2, now=T0 + H)[0], "repost")
         with self.assertLogs("t", level="WARNING"):
             self.assertEqual(self.post("Good luck everyone!", msg_id=3)[1], [])
-        self.assertEqual(len(self.bot.sent), 2)
-        self.assertIn("Не удалось распознать прогноз", self.bot.sent[1])
+        self.assertEqual(len(self.bot.sent), 3)
+        self.assertIn("Не удалось распознать прогноз", self.bot.sent[-1])
 
     def test_finished_event_sends_result_not_a_new_tip(self):
         self.feed.state["Arsenal"] = fin(2, 1)

@@ -117,6 +117,18 @@ def _fixture_metadata(t, status):
     return SPORT_RU.get(sport), start
 
 
+def format_pending(t, channel, status, next_check_at, tz):
+    if t.get("home") and t.get("away"):
+        event = f"{clean(t['home'], 120)} — {clean(t['away'], 120)}"
+    else:
+        event = clean(t.get("event") or UNK, 240)
+    _, start = _fixture_metadata(t, status)
+    state = status["status"]
+    kickoff = when(start, tz) if start and state == "Upcoming" else STATUS_RU.get(state, STATUS_RU["Unknown"])
+    return (f"⏳ Прогноз добавлен в ожидание: {event}. Канал: {clean(channel, 120)}. "
+            f"Начало: {kickoff}. Проверка запланирована на {when(next_check_at, tz)}.")
+
+
 def format_tip(t, channel, status, tz, translation=None, src_note="", edited=False, stats_text=""):
     e = html.escape
     sport, start = _fixture_metadata(t, status)

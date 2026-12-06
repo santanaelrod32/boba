@@ -199,6 +199,16 @@ class App:
         self.store.set_setting(key, 'sent')
         return True
 
+    def _notice_first_pending(self, tid, old, tip, channel, status, *, notify_ok):
+        key = f"pending_seen:{tid}"
+        if (old and old['outcome'] == 'pending') or self.store.get_setting(key):
+            return
+        row = self.tips.get(tid)
+        if row['outcome'] == 'pending' and row['next_check_at'] is not None:
+            self.store.set_setting(key, 'yes')
+            if notify_ok:
+                self.send(notify.format_pending(tip, channel, status, row['next_check_at'], self.tz))
+
     def stats_text(self, name):
         s = stats.channel_stats(self.tips.outcomes(), [name])
         return stats.format_channel(name, s[name], show_name=False)
@@ -506,14 +516,17 @@ class App:
                     self._finish(tid, self.tips.get(tid), outcome, note, st, now, self._message_result(t, st, now),
                                  notify_ok=self._notify_match(st, notify_ok and not (
                                      startup or recovering or t.get('silent_result'))))
-                processed.append(tid)
-                continue
-            verified = st.get('fixture_verified') and st['status'] in ('Live', 'Upcoming')
-            if (how != 'same' or (verified and old and old['event_status'] != st['status'])) and self._notify_match(
-                    st, notify_ok and not (startup or recovering)):
-                msg = notify.format_tip(t, name, st, self.tz, '', '', edited=(how == 'updated'), stats_text=self.stats_text(name))
-                mk = None if st['status'] == 'unresolved' else notify.tip_markup(tid)
-                self._send_match_notice(st, msg, mk, image_path=image_path)
+                    processed.append(tid)
+                    continue
+            else:
+                verified = st.get('fixture_verified') and st['status'] in ('Live', 'Upcoming')
+                if (how != 'same' or (verified and old and old['event_status'] != st['status'])) and self._notify_match(
+                        st, notify_ok and not (startup or recovering)):
+                    msg = notify.format_tip(t, name, st, self.tz, '', '', edited=(how == 'updated'), stats_text=self.stats_text(name))
+                    mk = None if st['status'] == 'unresolved' else notify.tip_markup(tid)
+                    self._send_match_notice(st, msg, mk, image_path=image_path)
+            if st['status'] != 'unresolved':
+                self._notice_first_pending(tid, old, t, name, st, notify_ok=notify_ok and not startup)
             self.log.info('Канал «%s», пост №%s: прогноз №%s сохранён. Статус события: %s.',
                           name, msg_id, tid, STATUS_RU.get(st['status'], 'неизвестен'))
             processed.append(tid)

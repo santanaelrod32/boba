@@ -2,9 +2,14 @@ import os, sys, unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from translate import detect_lang, machine_translate, market_ru
 from ocr import rebuild
-from notify import format_ocr_failure, format_sofascore_failure, format_tip, format_result, post_link
+from notify import format_ocr_failure, format_pending, format_sofascore_failure, format_tip, format_result, post_link
 
 class OutputTests(unittest.TestCase):
+    def test_pending_message_escapes_and_limits_names_and_uses_status_without_a_start(self):
+        text = format_pending({"home": "<" * 500, "away": "B & C"}, "VIP <tips>", {"status": "Live"}, 3600, "UTC")
+        self.assertIn(f"{'&lt;' * 120}… — B &amp; C. Канал: VIP &lt;tips&gt;.", text)
+        self.assertIn("Начало: 🔴 Идёт (лайв). Проверка запланирована на 01.01.1970 01:00.", text)
+
     def test_ocr_failure_message_format(self):
         self.assertEqual(
             format_ocr_failure("VIP <Ставки> & новости", 42, post_link(-1001234567890, 42, username="vip_tips")),

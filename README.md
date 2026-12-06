@@ -70,6 +70,8 @@ search details. `data/monitor.log` keeps one line per message.
    (links removed, no link to the post), channel statistics.
 
 ## Result checks
+- During normal monitoring, a tip entering Pending for the first time sends a Telegram alert with the
+  teams, channel, kickoff or match status, and the scheduled check time. Later checks do not repeat it.
 - First check 5 h after the tip arrives.
 - If the event has not started yet (tip posted early), the check moves to start + match length; no retry used.
 - If a matched event is still live or its result is not yet published: retries at +1.5 h, +3 h, +7 h, +19 h
