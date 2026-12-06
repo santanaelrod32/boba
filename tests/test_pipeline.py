@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, call, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app import App, H
 import backup
@@ -569,39 +569,69 @@ Arsenal v Chelsea"""
         tick = App.tick
 
         def check_due(app, at, **kwargs):
+            warm_up.assert_called()
+            client.start.assert_awaited()
             self.assertEqual(at, now)
-            self.assertCountEqual(app.tips.due(now), [pending, unresolved])
+            self.assertCountEqual(kwargs["tip_ids"], [pending, unresolved])
             for tid in (pending, unresolved):
                 self.assertEqual(app.tips.get(tid)["next_check_at"], now)
             return tick(app, at, **kwargs)
 
+        client = Mock(start=AsyncMock(), disconnect=AsyncMock())
+        client.session.save.return_value = "test-session"
+        cfg = {"show_browser": True, "chrome_profile_path": "shared-profile", "channels": ["not-scanned"]}
         with (patch.object(monitor, "DATA", self.dir), patch.object(sys, "argv", ["monitor.py", "check-now"]),
-              patch.object(monitor.time, "time", return_value=now), patch.object(monitor, "load_config", return_value={}),
+              patch.object(monitor.time, "time", return_value=now), patch.object(monitor, "load_config", return_value=cfg),
+              patch.object(monitor.ss, "get", side_effect={"api_id": "1", "api_hash": "test-hash"}.get),
+              patch.object(monitor.ss, "put"),
+              patch("telethon.TelegramClient", return_value=client) as connect,
               patch.object(monitor, "setup_logging", return_value=logging.getLogger("tips")),
               patch.object(monitor, "_saved_bot_pair", return_value=("123:test", "456")),
               patch("app.sports.warm_up") as warm_up, patch("app.sports.close_browser") as close_browser,
               patch("app.sports.lookup_sofascore", return_value=fin(3, 1, event_id=42, fixture_verified=True)) as lookup,
               patch("notify.Bot._call", return_value={"ok": True}) as telegram,
+              patch("notify.Bot.updates") as poll_bot,
               patch.object(App, "tick", check_due), self.assertLogs("tips", "INFO") as logs):
             monitor.main()
             monitor.main()
 
         self.assertTrue(any("поставлено прогнозов: 2." in msg for msg in logs.output))
         self.assertTrue(any("поставлено прогнозов: 0." in msg for msg in logs.output))
-        warm_up.assert_called_once()
-        close_browser.assert_called_once()
+        self.assertEqual(warm_up.call_args_list, [call(show_browser=True, profile_path="shared-profile")] * 2)
+        self.assertEqual(close_browser.call_count, 2)
+        self.assertEqual([c.kwargs["receive_updates"] for c in connect.call_args_list], [False, False])
+        self.assertEqual(client.start.await_count, 2)
+        self.assertEqual(client.disconnect.await_count, 2)
+        for method in ("get_dialogs", "get_entity", "iter_messages", "get_messages", "add_event_handler"):
+            getattr(client, method).assert_not_called()
+        poll_bot.assert_not_called()
         self.assertEqual(lookup.call_count, 2)
         self.assertEqual(tips.get(pending)["outcome"], "win")
         self.assertEqual(tips.get(unresolved)["outcome"], "loss")
         self.assertEqual(telegram.call_count, 2)
-        for call in telegram.call_args_list:
-            self.assertEqual((call.args[0], call.args[1]["chat_id"]), ("sendMessage", "456"))
-        messages = [call.args[1]["text"] for call in telegram.call_args_list]
+        for request in telegram.call_args_list:
+            self.assertEqual((request.args[0], request.args[1]["chat_id"]), ("sendMessage", "456"))
+        messages = [request.args[1]["text"] for request in telegram.call_args_list]
         self.assertTrue(any("Выигрыш" in message for message in messages))
         self.assertTrue(any("Проигрыш" in message for message in messages))
         self.assertEqual(tips.checks(unresolved)[:len(earlier_checks)], earlier_checks)
         for tid, row in unchanged.items():
             self.assertEqual(tips.get(tid), row)
+
+    def test_check_now_closes_telegram_and_browser_when_result_pass_fails(self):
+        self.addCleanup(self.app.store.close)
+        client = Mock(disconnect=AsyncMock())
+        with (patch.object(monitor, "DATA", self.dir), patch.object(sys, "argv", ["monitor.py", "check-now"]),
+              patch.object(monitor, "load_config", return_value={}), patch.object(monitor, "_saved_bot_pair", return_value=None),
+              patch.object(monitor.ss, "get", return_value=None),
+              patch.object(monitor, "client_start", return_value=(client, [])),
+              patch.object(monitor, "setup_logging", return_value=logging.getLogger("tips")),
+              patch("app.sports.warm_up"), patch("app.sports.close_browser") as close_browser,
+              patch.object(monitor, "_check_saved_tips", side_effect=RuntimeError("check failed")),
+              self.assertRaisesRegex(RuntimeError, "check failed")):
+            monitor.main()
+        client.disconnect.assert_awaited_once()
+        close_browser.assert_called_once()
 
     def test_legacy_unresolved_photo_is_rechecked_only_when_ocr_finds_a_bet(self):
         self.app.custom_lookup = False

@@ -9,7 +9,7 @@ echo Opening Google Chrome for SofaScore...
 start "" "%CHROME%" --remote-debugging-port=9222 --user-data-dir="C:\chrome_debug_profile" "https://www.sofascore.com"
 if errorlevel 1 exit /b 1
 timeout /t 5 /nobreak >nul
-call "%~dp0start_bot.bat"
+call "%~dp0start_bot.bat" "%~1"
 exit /b %ERRORLEVEL%
 
 :missing_chrome

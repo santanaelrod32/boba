@@ -95,10 +95,11 @@ search details. `data/monitor.log` keeps one line per message.
   unparsed posts for the next monitor startup, even if they're older than the normal startup scan.
   It keeps the check history and confirmed outcomes.
 - To check saved tips immediately, stop the monitor and double-click `CheckNow.bat` on Windows or run
-  `python monitor.py check-now`. This logs the number of active pending and unresolved tips queued,
-  ignores their scheduled check times, and runs one result-check pass without starting Telegram
-  monitoring. Both commands send newly settled results to the paired Telegram chat. `check-now`
-  does not reprocess photos.
+  `python monitor.py check-now`. The Windows launcher opens the same dedicated Chrome session as
+  `Start.bat` and uses the same Python interpreter. The command signs in to Telegram like `run` but
+  does not scan channels or listen for posts. It logs the number of active pending and unresolved
+  tips, checks them once without waiting for their scheduled times, and exits. Both manual commands
+  send newly settled results to the paired Telegram chat. `check-now` does not reprocess photos.
 - Postponed and still not played after the retries: Void. Cancelled/abandoned: Void.
 - Every check is stored with time, source and status (status-change history).
 

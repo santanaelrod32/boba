@@ -112,8 +112,8 @@ class TipStore:
     def queue_immediate_checks(self, now):
         with self.db:
             self._reset_unresolved(now)
-            return self.db.execute(
-                "UPDATE tips SET next_check_at=? WHERE active=1 AND outcome='pending'", (now,)).rowcount
+            return [row[0] for row in self.db.execute(
+                "UPDATE tips SET next_check_at=? WHERE active=1 AND outcome='pending' RETURNING id", (now,))]
 
     def due(self, now):
         return [r["id"] for r in self.db.execute(

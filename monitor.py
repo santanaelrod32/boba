@@ -94,7 +94,7 @@ def _shutdown_for_interrupt_sync():
         _INTERRUPT_EXECUTOR.shutdown(wait=False, cancel_futures=True)
     _exit_now(130)
 
-async def client_start():
+async def client_start(*, receive_updates=True):
     global _INTERRUPT_CLIENT
     from telethon import TelegramClient
     from telethon.sessions import StringSession
@@ -103,13 +103,14 @@ async def client_start():
         raise SystemExit("Не настроен вход в Telegram. Сначала выполни: python monitor.py setup")
     client = TelegramClient(StringSession(ss.get("session") or ""), int(api_id), api_hash,
                             connection_retries=3, retry_delay=3, auto_reconnect=True,
-                            request_retries=5, timeout=20)
+                            request_retries=5, timeout=20, receive_updates=receive_updates)
     if _INTERRUPT_TASK is not None:
         _INTERRUPT_CLIENT = client
     await client.start()  # first run asks phone, code and 2FA password in this terminal only
     session = client.session.save()
     ss.put("session", session)
-    await client.get_dialogs()
+    if receive_updates:
+        await client.get_dialogs()
     return client, [api_hash, session]
 
 async def cmd_list():
@@ -318,9 +319,6 @@ def offline_app(cfg):
     return app
 
 def cmd_reset_unresolved():
-    cmd_check_now(unresolved_only=True)
-
-def cmd_check_now(*, unresolved_only=False):
     import sports
     if not (DATA / "tips.db").is_file():
         raise SystemExit("База data/tips.db не найдена: проверять нечего.")
@@ -328,29 +326,55 @@ def cmd_check_now(*, unresolved_only=False):
     app = offline_app(cfg)
     try:
         now = int(time.time())
-        if unresolved_only:
-            tip_ids = app.tips.reset_unresolved_ids(now)
-            queued = len(tip_ids)
-            posts = app.store.queue_unresolved_posts()
-        else:
-            tip_ids = None
-            queued = app.tips.queue_immediate_checks(now)
+        tip_ids = app.tips.reset_unresolved_ids(now)
+        queued = len(tip_ids)
+        posts = app.store.queue_unresolved_posts()
         pair = _saved_bot_pair() if queued else None
         app.log = log = setup_logging(DATA / "monitor.log", [pair[0]] if pair else [])
         log.info("На немедленную проверку поставлено прогнозов: %s.", queued, extra={"standalone": True})
-        if unresolved_only:
-            log.info("Публикаций без распознанной ставки поставлено в очередь: %s.", posts)
+        log.info("Публикаций без распознанной ставки поставлено в очередь: %s.", posts)
         if queued:
             if pair:
                 app.bot = make_bot(pair)
             else:
                 log.warning("Получатель не привязан: результаты будут записаны без уведомлений Telegram.")
             try:
-                sports.warm_up(show_browser=cfg.get("show_browser", sports.SHOW_BROWSER),
-                               profile_path=cfg.get("chrome_profile_path"))
+                _warm_up_browser(cfg)
                 app.tick(now, tip_ids=tip_ids, manual=True)
             finally:
                 sports.close_browser()
+    finally:
+        app.store.close()
+
+def _warm_up_browser(cfg):
+    import sports
+    try:
+        sports.warm_up(show_browser=cfg.get("show_browser", sports.SHOW_BROWSER),
+                       profile_path=cfg.get("chrome_profile_path"))
+    except sports.SofaBrowserError as exc:
+        raise SystemExit(f"SofaScore: {exc}") from exc
+
+async def cmd_check_now():
+    import sports
+    if not (DATA / "tips.db").is_file():
+        raise SystemExit("База data/tips.db не найдена: проверять нечего.")
+    cfg = load_config(required=False)
+    try:
+        await asyncio.to_thread(_warm_up_browser, cfg)
+        await cmd_run(cfg, check_only=True)
+    finally:
+        if not _INTERRUPTED:
+            await asyncio.to_thread(sports.close_browser)
+
+def _check_saved_tips(cfg, log, bot):
+    app = offline_app(cfg)
+    app.log, app.bot = log, bot
+    try:
+        now = int(time.time())
+        tip_ids = app.tips.queue_immediate_checks(now)
+        log.info("На немедленную проверку поставлено прогнозов: %s.", len(tip_ids), extra={"standalone": True})
+        if tip_ids:
+            app.tick(now, tip_ids=tip_ids, manual=True)
     finally:
         app.store.close()
 
@@ -451,16 +475,17 @@ def _has_attached_photo(message):
     return isinstance(getattr(message, 'media', None), MessageMediaPhoto) and bool(message.photo)
 
 
-async def cmd_run(cfg):
+async def cmd_run(cfg, *, check_only=False):
     global _INTERRUPT_CLIENT, _INTERRUPT_EXECUTOR
     from telethon import events
     from app import App
     from notify import post_link
-    IMAGES.mkdir(parents=True, exist_ok=True)
+    if not check_only:
+        IMAGES.mkdir(parents=True, exist_ok=True)
     pair = _saved_bot_pair()
     bot = make_bot(pair) if pair else None
-    print("Подключаюсь к Telegram для чтения каналов…", flush=True)
-    client, secrets = await client_start()
+    print("Подключаюсь к Telegram…" if check_only else "Подключаюсь к Telegram для чтения каналов…", flush=True)
+    client, secrets = await client_start(receive_updates=not check_only)
     _INTERRUPT_CLIENT = client
     secrets += [s for s in (pair[0] if pair else None, ss.get("backup_key")) if s]
     log = setup_logging(DATA / "monitor.log", secrets)
@@ -468,6 +493,18 @@ async def cmd_run(cfg):
         log.warning("Получатель не привязан. Прогнозы будут сохраняться в базе. Чтобы получать их в Telegram, останови бота и выполни: start_bot.bat pair")
     else:
         log.info("Получатель уведомлений настроен.")
+    if check_only:
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        _INTERRUPT_EXECUTOR = ex
+        try:
+            await asyncio.get_running_loop().run_in_executor(ex, _check_saved_tips, cfg, log, bot)
+        finally:
+            if not _INTERRUPTED:
+                try:
+                    await client.disconnect()
+                finally:
+                    await asyncio.to_thread(ex.shutdown, wait=True, cancel_futures=True)
+        return
     log.info("Проверяю доступ к каналам: %d.", len(cfg["channels"]))
     chats = []
     seen_channels = set()
@@ -740,13 +777,7 @@ def main():
     elif cmd == "check":
         asyncio.run(_run_async(cmd_check(load_config())))
     elif cmd == "run":
-        import sports
-        cfg = load_config()
-        try:
-            sports.warm_up(show_browser=cfg.get("show_browser", sports.SHOW_BROWSER),
-                           profile_path=cfg.get("chrome_profile_path"))
-        except sports.SofaBrowserError as exc:
-            raise SystemExit(f"SofaScore: {exc}") from exc
+        _warm_up_browser(load_config())
         while True:  # auto-restart if the connection is lost
             try:
                 asyncio.run(_run_async(cmd_run(load_config())))
@@ -756,7 +787,7 @@ def main():
     elif cmd == "stats":
         print(offline_app(load_config(required=False)).all_stats_text())
     elif cmd == "check-now":
-        cmd_check_now()
+        asyncio.run(_run_async(cmd_check_now()))
     elif cmd == "reset-unresolved":
         cmd_reset_unresolved()
     elif cmd == "backup":

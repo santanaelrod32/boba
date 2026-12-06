@@ -1,4 +1,6 @@
 @echo off
-cd /d "%~dp0" || exit /b 1
-python monitor.py check-now
+setlocal
+call "%~dp0Start.bat" check-now
+set "STATUS=%ERRORLEVEL%"
 pause
+exit /b %STATUS%
