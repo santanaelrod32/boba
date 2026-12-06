@@ -1,0 +1,3 @@
+channels = []
+show_browser = false
+chrome_profile_path = "./chrome_profile"
